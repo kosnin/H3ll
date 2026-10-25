@@ -474,5 +474,5 @@ class Game {
 
 // Start the game when page loads
 window.addEventListener('DOMContentLoaded', () => {
-    new Game();
+    window.__game = new Game();
 });

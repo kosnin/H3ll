@@ -278,7 +278,17 @@ class GiantHand {
         const palmEdges = new THREE.LineSegments(new THREE.EdgesGeometry(palmGeo), outlineMat);
         palmEdges.position.copy(palm.position);
         group.add(palmEdges);
-        this.collisionBoxes.push({ center: new THREE.Vector3(0, 0, 0), halfX: 5, halfY: 1, halfZ: 6 });
+        this.collisionBoxes.push({
+            center: new THREE.Vector3(0, 0, 0),
+            halfX: 5.0,
+            halfY: 1.0,
+            halfZ: 6.0,
+            angle: 0,
+            hasAngle: false,
+            cosF: 1,
+            sinF: 0,
+            label: 'palm'
+        });
 
         // 5 fingers spread - matching reference picture with wider gaps
         const fingerData = [
@@ -290,9 +300,14 @@ class GiantHand {
         ];
 
         for (const f of fingerData) {
+            const cosA = Math.cos(f.angle);
+            const sinA = Math.sin(f.angle);
+            const cx = f.x + sinA * f.len * 0.5;
+            const cz = f.z + f.len * 0.5 * cosA;
+
             const fingerGeo = new THREE.BoxGeometry(1.8, 1.8, f.len);
             const finger = new THREE.Mesh(fingerGeo, material.clone());
-            finger.position.set(f.x, 0, f.z + f.len * 0.5);
+            finger.position.set(cx, 0, cz);
             finger.rotation.y = f.angle;
             group.add(finger);
 
@@ -301,16 +316,19 @@ class GiantHand {
             fEdges.rotation.y = finger.rotation.y;
             group.add(fEdges);
 
-            // Approximate collision box for each finger
-            const cosA = Math.cos(f.angle);
-            const sinA = Math.sin(f.angle);
-            const cx = f.x + sinA * f.len * 0.5;
-            const cz = f.z + f.len * 0.5 * cosA;
+            // 5本指それぞれの直方体6面全体を正確かつ完全にカバーするOBB判定ボックス
+            // メッシュサイズ: 幅1.8(halfX 0.9), 厚み1.8(halfY 0.9), 長さf.len(halfZ f.len*0.5)
+            // halfX: 1.0, halfY: 1.0, halfZ: f.len*0.5 + 0.6 により全6面（上下・左右・先端・根元）で確実に接触を検知
             this.collisionBoxes.push({
                 center: new THREE.Vector3(cx, 0, cz),
-                halfX: f.len * 0.5 * Math.abs(sinA) + 0.9,
-                halfY: 0.9,
-                halfZ: f.len * 0.5 * Math.abs(cosA) + 0.9
+                halfX: 1.0,
+                halfY: 1.0,
+                halfZ: f.len * 0.5 + 0.6,
+                angle: f.angle,
+                hasAngle: f.angle !== 0,
+                cosF: cosA,
+                sinF: sinA,
+                label: f.label
             });
         }
 
@@ -322,7 +340,17 @@ class GiantHand {
         const wEdges = new THREE.LineSegments(new THREE.EdgesGeometry(wristGeo), outlineMat.clone());
         wEdges.position.copy(wrist.position);
         group.add(wEdges);
-        this.collisionBoxes.push({ center: new THREE.Vector3(2, 0, -10), halfX: 5, halfY: 1, halfZ: 4 });
+        this.collisionBoxes.push({
+            center: new THREE.Vector3(2, 0, -10),
+            halfX: 5.0,
+            halfY: 1.0,
+            halfZ: 4.0,
+            angle: 0,
+            hasAngle: false,
+            cosF: 1,
+            sinF: 0,
+            label: 'wrist'
+        });
 
         this.mesh = group;
         this.mesh.rotation.y = -Math.PI * 0.75; // Pointing "Left-Back" (-X, -Z) from basePos
@@ -337,6 +365,9 @@ class GiantHand {
 
     update(deltaTime, boundsY) {
         this.age += deltaTime;
+
+        // Record Y BEFORE position update for sweep collision detection
+        this.prevMeshY = this.mesh.position.y;
 
         const landY = -this.bounds.y + 2;
 
@@ -366,32 +397,68 @@ class GiantHand {
     }
 
     checkCollision(playerPos, playerRadius) {
-        if (this.age < 0) return false;
+        if (!this.mesh.visible) return false;
 
         const scale = this.handScale;
-        const cosR = Math.cos(-this.mesh.rotation.y);
-        const sinR = Math.sin(-this.mesh.rotation.y);
+
+        // 手のグループ全体のY軸回転角 (this.mesh.rotation.y) に対する逆回転
+        // Three.js の rotation.y の回転行列 R_y(rotY) に対する逆行列 (転置行列):
+        // [ cos(rotY), -sin(rotY) ]
+        // [ sin(rotY),  cos(rotY) ]
+        const cosG = Math.cos(this.mesh.rotation.y);
+        const sinG = Math.sin(this.mesh.rotation.y);
 
         const relX = playerPos.x - this.mesh.position.x;
-        const relY = playerPos.y - this.mesh.position.y;
         const relZ = playerPos.z - this.mesh.position.z;
+        const localX = (cosG * relX - sinG * relZ) / scale;
+        const localZ = (sinG * relX + cosG * relZ) / scale;
 
-        const localX = (cosR * relX - sinR * relZ) / scale;
-        const localY = relY / scale;
-        const localZ = (sinR * relX + cosR * relZ) / scale;
+        // --- Y軸スイープ判定 ---
+        // 手が上下に動いていてもすり抜けず常につくよう、前フレーム〜現フレームのY移動範囲を完全網羅
+        const currentY = this.mesh.position.y;
+        const prevY = (this.prevMeshY !== undefined) ? this.prevMeshY : currentY;
+        const sweepMinY = Math.min(prevY, currentY);
+        const sweepMaxY = Math.max(prevY, currentY);
 
         for (const box of this.collisionBoxes) {
-            const dx = Math.abs(localX - box.center.x) - box.halfX;
-            const dy = Math.abs(localY - box.center.y) - box.halfY;
-            const dz = Math.abs(localZ - box.center.z) - box.halfZ;
+            // ワールド空間におけるこのボックスの Y 移動範囲
+            const boxYMin = sweepMinY + (box.center.y - box.halfY) * scale;
+            const boxYMax = sweepMaxY + (box.center.y + box.halfY) * scale;
 
-            const closest = Math.sqrt(
-                Math.max(0, dx) * Math.max(0, dx) +
-                Math.max(0, dy) * Math.max(0, dy) +
-                Math.max(0, dz) * Math.max(0, dz)
+            // プレイヤーとボックスの Y 軸距離（ワールド空間）
+            let dyWorld = 0;
+            if (playerPos.y < boxYMin) {
+                dyWorld = boxYMin - playerPos.y;
+            } else if (playerPos.y > boxYMax) {
+                dyWorld = playerPos.y - boxYMax;
+            }
+            const dyLocal = dyWorld / scale;
+
+            // ボックス中心への相対座標
+            const rx = localX - box.center.x;
+            const rz = localZ - box.center.z;
+
+            // 指ごとの傾き角 (box.angle) に対する逆回転
+            let fx = rx;
+            let fz = rz;
+            if (box.hasAngle) {
+                fx = box.cosF * rx - box.sinF * rz;
+                fz = box.sinF * rx + box.cosF * rz;
+            }
+
+            // 直方体 (OBB) の 6 面に対する最短距離 (ローカル空間)
+            const dxLocal = Math.max(0, Math.abs(fx) - box.halfX);
+            const dzLocal = Math.max(0, Math.abs(fz) - box.halfZ);
+
+            // 3D 空間での最短距離
+            const distLocal = Math.sqrt(
+                dxLocal * dxLocal +
+                dyLocal * dyLocal +
+                dzLocal * dzLocal
             );
 
-            if (closest < playerRadius / scale) {
+            // プレイヤー球体の半径（ワールド空間）と比較して衝突判定
+            if (distLocal * scale < playerRadius) {
                 return true;
             }
         }
@@ -504,8 +571,8 @@ class RushingCar {
             this.mesh.rotation.y = Math.PI;
         }
 
-        // Scale up
-        this.mesh.scale.setScalar(2.3);
+        // Scale up (width 2.2x)
+        this.mesh.scale.set(2.3 * 2.2, 2.3, 2.3 * 1.5);
 
         this.scene.add(this.mesh);
     }
@@ -521,7 +588,7 @@ class RushingCar {
         if (boundsY) {
             const normalizedHeight = (this.position.y + boundsY) / (2 * boundsY);
             const heightScale = 0.55 + normalizedHeight * 0.9;
-            this.mesh.scale.setScalar(2.3 * heightScale);
+            this.mesh.scale.set(2.3 * 2.2 * heightScale, 2.3 * heightScale, 2.3 * 1.5 * heightScale);
         }
 
         // Check if car went off screen
@@ -554,8 +621,36 @@ class RushingCar {
     }
 
     checkCollision(playerPos, playerRadius) {
-        const dist = playerPos.distanceTo(this.position);
-        return dist < this.hitRadius + playerRadius;
+        // Compute half-extents in world space
+        const heightScale = this.mesh.scale.y / 2.3; // get current heightScale
+        const halfLength = (7.6 * 2.3 * 1.5 * heightScale) * 0.5;
+        const halfWidth = (3.8 * 2.3 * 2.2 * heightScale) * 0.5;
+        const halfHeight = (2.5 * 2.3 * heightScale) * 0.5;
+
+        // Player relative position to car center
+        const relX = Math.abs(playerPos.x - this.position.x);
+        const relY = Math.abs(playerPos.y - this.position.y);
+        const relZ = Math.abs(playerPos.z - this.position.z);
+
+        let dx, dz;
+        if (this.direction.x !== 0) {
+            // Car moves along X, so length is along X, width is along Z
+            dx = relX - halfLength;
+            dz = relZ - halfWidth;
+        } else {
+            // Car moves along Z, so length is along Z, width is along X
+            dx = relX - halfWidth;
+            dz = relZ - halfLength;
+        }
+        const dy = relY - halfHeight;
+
+        const closest = Math.sqrt(
+            Math.max(0, dx) * Math.max(0, dx) +
+            Math.max(0, dy) * Math.max(0, dy) +
+            Math.max(0, dz) * Math.max(0, dz)
+        );
+
+        return closest < playerRadius;
     }
 
     destroy() {
